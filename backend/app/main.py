@@ -611,39 +611,17 @@ async def update_manifest(
     changes = payload.model_dump(exclude_unset=True, mode="json")
     if not changes:
         raise HTTPException(status_code=422, detail="No se enviaron cambios para el manifiesto")
+    changes["updated_at"] = utc_now()
     new_date = changes.get("manifest_date")
     if new_date and new_date != current["manifest_date"]:
-        numbers = await database.shipments.distinct(
-            "address_number", {"manifest_id": manifest_id}
-        )
-        if numbers and await database.shipments.find_one(
+        # Rescheduled shipments keep their addresses outside the new-assignment index.
+        await database.shipments.update_many(
+            {"manifest_id": manifest_id, "shipment_date": {"$ne": new_date}},
             {
-                "shipment_date": new_date,
-                "address_number": {"$in": numbers},
-                "manifest_id": {"$type": "string", "$ne": manifest_id},
+                "$set": {"shipment_date": new_date, "updated_at": changes["updated_at"]},
+                "$unset": {"address_assignment_version": ""},
             },
-            {"address_number": 1},
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail="La nueva fecha ya tiene direcciones asignadas a otros manifiestos. Elige otra fecha.",
-            )
-    changes["updated_at"] = utc_now()
-    if new_date and new_date != current["manifest_date"]:
-        try:
-            await database.shipments.update_many(
-                {"manifest_id": manifest_id},
-                {"$set": {"shipment_date": new_date, "updated_at": utc_now()}},
-            )
-        except DuplicateKeyError as exc:
-            await database.shipments.update_many(
-                {"manifest_id": manifest_id, "shipment_date": new_date},
-                {"$set": {"shipment_date": current["manifest_date"], "updated_at": utc_now()}},
-            )
-            raise HTTPException(
-                status_code=409,
-                detail="La fecha recibió una dirección usada mientras se actualizaba el manifiesto. Inténtalo de nuevo.",
-            ) from exc
+        )
     await database.manifests.update_one({"_id": manifest_oid}, {"$set": changes})
 
     updated = serialize(await database.manifests.find_one({"_id": manifest_oid}))
